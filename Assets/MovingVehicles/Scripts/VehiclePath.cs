@@ -53,6 +53,7 @@ namespace MovingVehicles
         private float[]     _waypointDists;   // path-local cumulative distance at each waypoint
         private float[]     _stopDurations;   // parallel to _waypoints; 0 if no WaypointStop
         private float       _totalStopTime;
+        private float[]     _stopPathDists;   // path-local distance of each waypoint that has a stop
         private bool        _ready;
 
         // ---------------------------------------------------------------
@@ -115,14 +116,42 @@ namespace MovingVehicles
                 Vector3 a, b; Quaternion q;
                 SampleRaw(distance - headingSmoothing, out a, out q);
                 SampleRaw(distance + headingSmoothing, out b, out q);
-                Vector3 chord = b - a; chord.y = 0f;   // heading follows the ground plane; pitch kept from the segment
-                if (chord.sqrMagnitude > 1e-6f)
+                Vector3 chord = b - a; chord.y = 0f;   // flat chord for the heading; the rise (b.y - a.y) gives the pitch below
+                Vector3 fwd = rotation * Vector3.forward;
+                Vector3 flat = new Vector3(fwd.x, 0f, fwd.z);
+                if (flat.sqrMagnitude > 1e-6f && chord.sqrMagnitude > 1e-8f)
                 {
-                    Vector3 fwd = rotation * Vector3.forward;
-                    Vector3 flat = new Vector3(fwd.x, 0f, fwd.z);
-                    float pitchY = flat.sqrMagnitude > 1e-6f ? fwd.y / flat.magnitude : 0f;
-                    Vector3 h = chord.normalized;
-                    rotation = Quaternion.LookRotation(new Vector3(h.x, pitchY, h.z).normalized);
+                    // On a hairpin the chord gets short and can point sideways or backwards, so trust it
+                    // fully only when it is at least half of its full length (2 * headingSmoothing),
+                    // fade to the raw segment heading below that, and ignore it if it points away from it.
+                    Vector3 rawDir = flat.normalized;
+                    float w = Mathf.Clamp01(chord.magnitude / headingSmoothing);   // chord.magnitude <= 2 * headingSmoothing
+                    if (Vector3.Dot(chord, rawDir) <= 0f) w = 0f;
+                    Vector3 h = chord.normalized * w + rawDir * (1f - w);
+                    if (h.sqrMagnitude > 1e-6f)
+                    {
+                        h.Normalize();
+                        // pitch comes from the same chord (rise over run), so it eases through grade changes too
+                        float rawPitch = fwd.y / flat.magnitude;
+                        float pitchY = Mathf.Lerp(rawPitch, (b.y - a.y) / chord.magnitude, w);
+                        rotation = Quaternion.LookRotation(new Vector3(h.x, pitchY, h.z).normalized);
+                    }
+                }
+            }
+            // A vehicle waiting at a WaypointStop is sampled exactly on the waypoint, where the smoothed
+            // heading would be the mid-turn chord. Ease back to the incoming segment heading near stops,
+            // so a stopped vehicle faces along the road it arrived on and turns as it departs.
+            if (headingSmoothing > 0.01f && _stopPathDists != null)
+            {
+                float dl = distance - spawnLeadDistance;
+                for (int k = 0; k < _stopPathDists.Length; k++)
+                {
+                    float dd = Mathf.Abs(dl - _stopPathDists[k]);
+                    if (dd >= headingSmoothing) continue;
+                    Vector3 sp; Quaternion sr;
+                    SampleRaw(spawnLeadDistance + _stopPathDists[k], out sp, out sr);   // incoming segment heading
+                    rotation = Quaternion.Slerp(sr, rotation, dd / headingSmoothing);
+                    break;
                 }
             }
             return true;
@@ -163,19 +192,22 @@ namespace MovingVehicles
                 return true;
             }
 
-            // On the path – walk through segments
-            float remaining = d;
-            for (int i = 0; i < _segLengths.Length; i++)
+            // On the path – binary-search the cumulative waypoint distances (O(log n), was a linear walk)
+            int lo = 0, hi = _segLengths.Length - 1;
+            if (_waypointDists[hi + 1] >= d)
             {
-                if (remaining <= _segLengths[i])
+                while (lo < hi)
                 {
-                    float t   = (i == 0 && _segLengths[i] < 0.0001f) ? 0f : remaining / _segLengths[i];
-                    Vector3 dir = (_waypoints[i + 1].position - _waypoints[i].position).normalized;
-                    position = Vector3.LerpUnclamped(_waypoints[i].position, _waypoints[i + 1].position, t);
-                    rotation = Quaternion.LookRotation(dir);
-                    return true;
+                    int mid = (lo + hi) >> 1;
+                    if (_waypointDists[mid + 1] >= d) hi = mid; else lo = mid + 1;
                 }
-                remaining -= _segLengths[i];
+                int i = lo;
+                float remaining = d - _waypointDists[i];
+                float t   = (i == 0 && _segLengths[i] < 0.0001f) ? 0f : remaining / _segLengths[i];
+                Vector3 dir = (_waypoints[i + 1].position - _waypoints[i].position).normalized;
+                position = Vector3.LerpUnclamped(_waypoints[i].position, _waypoints[i + 1].position, t);
+                rotation = Quaternion.LookRotation(dir);
+                return true;
             }
 
             // Fallback (floating-point overshoot)
@@ -243,6 +275,11 @@ namespace MovingVehicles
                 _stopDurations[i] = (stop != null) ? Mathf.Max(0f, stop.stopDuration) : 0f;
                 _totalStopTime   += _stopDurations[i];
             }
+
+            var stops = new List<float>();
+            for (int i = 0; i < _waypoints.Length; i++)
+                if (_stopDurations[i] > 0f) stops.Add(_waypointDists[i]);
+            _stopPathDists = stops.ToArray();
 
             _ready = true;
         }
